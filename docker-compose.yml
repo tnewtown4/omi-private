@@ -1,0 +1,192 @@
+services:
+  # =============================================================================
+  # Core Backend API
+  # =============================================================================
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: omi-backend
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      minio:
+        condition: service_healthy
+      meilisearch:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+      - backend-data:/app/data
+    restart: unless-stopped
+    networks:
+      - omi-network
+
+  # =============================================================================
+  # Speech-to-Text: Faster Whisper (GPU)
+  # =============================================================================
+  whisper:
+    image: fedirz/faster-whisper-server:latest-cuda
+    container_name: omi-whisper
+    ports:
+      - "${WHISPER_PORT:-8001}:8000"
+    environment:
+      - WHISPER__MODEL=${WHISPER_MODEL:-Systran/faster-whisper-large-v3}
+      - WHISPER__DEVICE=cuda
+      - WHISPER__COMPUTE_TYPE=float16
+    volumes:
+      - whisper-models:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    networks:
+      - omi-network
+
+  # =============================================================================
+  # LLM: Ollama (GPU)
+  # =============================================================================
+  ollama:
+    image: ollama/ollama:latest
+    container_name: omi-ollama
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    networks:
+      - omi-network
+
+  # =============================================================================
+  # Vector Database: Qdrant
+  # =============================================================================
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: omi-qdrant
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY:-}
+    restart: unless-stopped
+    networks:
+      - omi-network
+
+  # =============================================================================
+  # Database: PostgreSQL
+  # =============================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: omi-postgres
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-omi}
+      - POSTGRES_USER=${POSTGRES_USER:-omi}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-changeme}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-omi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - omi-network
+
+  # =============================================================================
+  # Object Storage: MinIO (S3-compatible)
+  # =============================================================================
+  minio:
+    image: minio/minio:latest
+    container_name: omi-minio
+    ports:
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    environment:
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-changeme123}
+    volumes:
+      - minio-data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - omi-network
+
+  # =============================================================================
+  # Cache: Redis
+  # =============================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: omi-redis
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command: redis-server --requirepass ${REDIS_PASSWORD:-changeme}
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-changeme}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - omi-network
+
+  # =============================================================================
+  # Search: Meilisearch
+  # =============================================================================
+  meilisearch:
+    image: getmeili/meilisearch:latest
+    container_name: omi-meilisearch
+    ports:
+      - "${MEILISEARCH_PORT:-7700}:7700"
+    environment:
+      - MEILI_MASTER_KEY=${MEILISEARCH_KEY:-changeme}
+      - MEILI_ENV=production
+    volumes:
+      - meilisearch-data:/meili_data
+    restart: unless-stopped
+    networks:
+      - omi-network
+
+volumes:
+  backend-data:
+  whisper-models:
+  ollama-models:
+  postgres-data:
+  qdrant-data:
+  minio-data:
+  redis-data:
+  meilisearch-data:
+
+networks:
+  omi-network:
+    driver: bridge
